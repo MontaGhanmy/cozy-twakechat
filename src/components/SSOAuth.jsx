@@ -1,190 +1,175 @@
-import React, { useState, useEffect } from "react";
-import flag from "cozy-flags";
+import React, { useState, useEffect } from 'react'
 
-const API_BASE = flag('chat.api-base')
+import flag from 'cozy-flags'
 
 /**
- * SSO Authentication component that handles top-level redirect flow
- * Always assumes user is not authenticated and redirects to SSO login
+ * SSO Authentication component with hybrid auth support
+ * 
+ * Hybrid flow:
+ * 1. If loginToken in URL → fresh login, use auth.html with token
+ * 2. Else check /api/auth/status:
+ *    - If authenticated (session exists) → load chat directly (skip SSO)
+ *    - If not authenticated → redirect to SSO login
+ * 
+ * This allows:
+ * - Fast subsequent visits when session cookies work (non-incognito)
+ * - Full SSO flow when cookies are blocked (incognito)
  */
-const SSOAuth = ({ onAuthenticated, children }) => {
-  const [, setHomeserver] = useState(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState(null);
-  const [isAuthenticated, setIsAuthenticated] = useState(false);
+const SSOAuth = ({ onAuthenticated }) => {
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState(null)
+
+  // Get API_BASE inside component to ensure flags are loaded
+  const getApiBase = () => flag('chat.api-base')
 
   useEffect(() => {
     // Check for error parameters in URL
-    const urlParams = new URLSearchParams(window.location.search);
-    const urlError = urlParams.get("error");
-    const errorDescription = urlParams.get("error_description");
-    const authSuccess = urlParams.get("auth") === "success";
+    const urlParams = new URLSearchParams(window.location.search)
+    const urlError = urlParams.get('error')
+    const errorDescription = urlParams.get('error_description')
+    const loginToken = urlParams.get('loginToken')
+    const homeserver = urlParams.get('homeserver')
 
     if (urlError) {
-      console.error("[SSOAuth] Error in URL:", urlError, errorDescription);
+      console.error('[SSOAuth] Error in URL:', urlError, errorDescription)
       setError({
         error: urlError,
-        description: errorDescription,
-      });
-      setLoading(false);
-      return;
+        description: errorDescription
+      })
+      setLoading(false)
+      return
     }
 
-    // If we have auth=success parameter, we're returning from successful callback
-    // Fetch homeserver and show iframe
-    if (authSuccess) {
-      console.log(
-        "[SSOAuth] Returning from successful authentication callback",
-      );
-      fetchHomeserverForIframe();
+    // If we have loginToken and homeserver, we're returning from SSO callback
+    // This is a fresh login - pass token to iframe's auth.html
+    if (loginToken && homeserver) {
+      console.log('[SSOAuth] Received loginToken from callback (fresh login)')
+      handleFreshLogin(loginToken, homeserver)
     } else {
-      // Initial load or no auth success - always redirect to login
-      console.log("[SSOAuth] Initial load, redirecting to SSO login...");
-      fetchHomeserverAndRedirect();
+      // No loginToken - check if user has an existing session (hybrid auth)
+      console.log('[SSOAuth] No loginToken, checking existing session...')
+      waitForFlagsAndProceed()
     }
-  }, []);
+  }, [])
 
-  const fetchHomeserverForIframe = async () => {
+  // Wait for flags to be loaded before making API calls
+  const waitForFlagsAndProceed = () => {
+    const apiBase = getApiBase()
+    
+    if (apiBase) {
+      console.log('[SSOAuth] API_BASE ready:', apiBase)
+      checkSessionAndDecide()
+    } else {
+      console.log('[SSOAuth] Waiting for flags to load...')
+      // Retry after a short delay
+      setTimeout(waitForFlagsAndProceed, 100)
+    }
+  }
+
+  const handleFreshLogin = (loginToken, homeserver) => {
+    console.log('[SSOAuth] Fresh login with loginToken, homeserver:', homeserver)
+    setLoading(false)
+
+    // Clean up URL by removing loginToken and homeserver parameters
+    const url = new URL(window.location.href)
+    url.searchParams.delete('loginToken')
+    url.searchParams.delete('homeserver')
+    window.history.replaceState({}, '', url.toString())
+
+    // Notify parent component - fresh login needs auth.html
+    if (onAuthenticated) {
+      onAuthenticated({
+        loginToken,
+        homeserver,
+        useFreshLogin: true // Tell App to use auth.html with loginToken
+      })
+    }
+  }
+
+  const checkSessionAndDecide = async () => {
     try {
-      const homeserverResponse = await fetch(`${API_BASE}/api/homeserver`, {
-        credentials: "include",
-      });
+      const apiBase = getApiBase()
+      // Check if user has an existing session (works when cookies are available)
+      const statusResponse = await fetch(`${apiBase}/api/auth/status`, {
+        credentials: 'include'
+      })
 
-      if (!homeserverResponse.ok) {
-        throw new Error(
-          `Failed to fetch homeserver: ${homeserverResponse.status}`,
-        );
+      if (!statusResponse.ok) {
+        throw new Error(`Failed to check auth status: ${statusResponse.status}`)
       }
 
-      const homeserverData = await homeserverResponse.json();
-      const fetchedHomeserver = homeserverData.homeserver;
+      const statusData = await statusResponse.json()
+      console.log('[SSOAuth] Auth status:', statusData)
 
-      console.log("[SSOAuth] Homeserver fetched:", fetchedHomeserver);
-      setHomeserver(fetchedHomeserver);
-      setIsAuthenticated(true);
-      setLoading(false);
+      if (statusData.authenticated && statusData.homeserver) {
+        // User has valid session - load chat directly (skip SSO)
+        console.log(
+          '[SSOAuth] Valid session found, loading chat directly, homeserver:',
+          statusData.homeserver
+        )
+        setLoading(false)
 
-      // Notify parent component
-      if (onAuthenticated) {
-        onAuthenticated(fetchedHomeserver);
+        if (onAuthenticated) {
+          onAuthenticated({
+            homeserver: statusData.homeserver,
+            useFreshLogin: false // Tell App to load chat directly (no auth.html)
+          })
+        }
+      } else {
+        // No valid session - redirect to SSO login
+        console.log('[SSOAuth] No valid session, redirecting to SSO login...')
+        redirectToLogin()
       }
-
-      // Clean up URL by removing auth parameter
-      const url = new URL(window.location.href);
-      url.searchParams.delete("auth");
-      window.history.replaceState({}, "", url.toString());
     } catch (err) {
-      console.error("[SSOAuth] Error fetching homeserver:", err);
-      setError({
-        error: "homeserver_fetch_error",
-        description: err.message,
-      });
-      setLoading(false);
+      console.error('[SSOAuth] Error checking session:', err)
+      // On error (e.g., cookies blocked), fall back to SSO login
+      console.log('[SSOAuth] Falling back to SSO login...')
+      redirectToLogin()
     }
-  };
+  }
 
-  const fetchHomeserverAndRedirect = async () => {
+  const redirectToLogin = async () => {
     try {
-      // First, get homeserver from API
-      const homeserverResponse = await fetch(`${API_BASE}/api/homeserver`, {
-        credentials: "include",
-      });
-
-      if (!homeserverResponse.ok) {
-        throw new Error(
-          `Failed to fetch homeserver: ${homeserverResponse.status}`,
-        );
-      }
-
-      const homeserverData = await homeserverResponse.json();
-      const fetchedHomeserver = homeserverData.homeserver;
-
-      console.log("[SSOAuth] Homeserver fetched:", fetchedHomeserver);
-      setHomeserver(fetchedHomeserver);
-
-      // Get login URL and redirect
-      const loginUrlResponse = await fetch(`${API_BASE}/api/auth/login-url`, {
-        credentials: "include",
-      });
+      const apiBase = getApiBase()
+      // Get login URL from API
+      const loginUrlResponse = await fetch(`${apiBase}/api/auth/login-url`, {
+        credentials: 'include'
+      })
 
       if (!loginUrlResponse.ok) {
-        throw new Error(`Failed to get login URL: ${loginUrlResponse.status}`);
+        throw new Error(`Failed to get login URL: ${loginUrlResponse.status}`)
       }
 
-      const loginData = await loginUrlResponse.json();
-      const loginUrl = loginData.loginUrl;
+      const loginData = await loginUrlResponse.json()
+      const loginUrl = loginData.loginUrl
 
-      console.log("[SSOAuth] Redirecting to SSO login:", loginUrl);
+      console.log('[SSOAuth] Redirecting to SSO login:', loginUrl)
 
       // Top-level redirect to Matrix SSO
-      window.location.href = loginUrl;
+      window.location.href = loginUrl
     } catch (err) {
-      console.error("[SSOAuth] Error:", err);
+      console.error('[SSOAuth] Error:', err)
       setError({
-        error: "initialization_error",
-        description: err.message,
-      });
-      setLoading(false);
+        error: 'initialization_error',
+        description: err.message
+      })
+      setLoading(false)
     }
-  };
+  }
 
-  // Show loading state
+  // Log loading state
   if (loading) {
-    return (
-      <div
-        style={{
-          display: "flex",
-          justifyContent: "center",
-          alignItems: "center",
-          height: "100vh",
-          flexDirection: "column",
-        }}
-      >
-        <p>Initializing authentication...</p>
-      </div>
-    );
+    console.log('[SSOAuth] Loading...')
+    return null
   }
 
-  // Show error state
+  // Log error state
   if (error) {
-    return (
-      <div
-        style={{
-          padding: "20px",
-          maxWidth: "600px",
-          margin: "0 auto",
-        }}
-      >
-        <h2>Authentication Error</h2>
-        <p>
-          <strong>Error:</strong> {error.error}
-        </p>
-        {error.description && <p>{error.description}</p>}
-        <button
-          onClick={() => (window.location.href = "/")}
-          style={{
-            marginTop: "15px",
-            padding: "10px 20px",
-            background: "#2196f3",
-            color: "white",
-            border: "none",
-            borderRadius: "4px",
-            cursor: "pointer",
-          }}
-        >
-          Retry
-        </button>
-      </div>
-    );
+    console.log('[SSOAuth] Error state:', error.error, error.description)
+    return null
   }
 
-  // If authenticated, render children (the iframe)
-  if (isAuthenticated) {
-    console.log("THE USER HAS BEEN AUTHENTICATED, showing iframe.");
-    return children;
-  }
+  return null
+}
 
-  return null;
-};
-
-export default SSOAuth;
+export default SSOAuth
